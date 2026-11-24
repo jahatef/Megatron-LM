@@ -17,6 +17,25 @@ runs/
 /test_cases/
 **/dist/
 
+# Generated checkpoint directories (root level only)
+/checkpoints/
+/checkpoints-*/
+
+# Generated config folders
+/examples/vit/configs/
+/examples/vit/eval-configs/
+/examples/vit/pretrain-configs/
+
+completed_eval_configs.txt
+evals/
+figures/
+*.pt
+log.txt
+*.bin
+pretrain/
+*.pickle
+*.log
+
 # Sphinx documentation
 docs/_build
 docs/apidocs
