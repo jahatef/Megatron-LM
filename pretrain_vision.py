@@ -7,7 +7,7 @@ import torch.nn.functional as F
 import numpy as np
 from torch import Tensor
 
-from megatron.core import tensor_parallel
+from megatron.core import tensor_parallel, parallel_state
 from megatron.core.enums import ModelType
 from megatron.core.transformer.transformer_block import TransformerBlock
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -36,6 +36,8 @@ from megatron.core.datasets.vision_dataset import (
     MegatronVisionDataset,
 )
 from megatron.core.datasets.utils import Split
+
+from megatron.core.datasets.mixup import MixupCutmix
 
 
 
@@ -190,7 +192,6 @@ class MegatronViT(GraphableMegatronModule, MegatronModule):
             )
 
         attention_mask = None
-        rot = torch.cat([rotary_pos_emb.sin(), rotary_pos_emb.cos()],-1)
         #print(f"DEBUG: rotary_pos_emb size: {rot.size()}, rotary_pos_emb: {rot}")
         #print(f"DEBUG: x before attention size: {x.size()}, x: {x}")
         x = self.encoder(
@@ -366,13 +367,47 @@ def get_batch(data_iterator):
     return images, labels, paths, class_name, idx
 
 # -----------------------
+# MixUp / CutMix
+# -----------------------
+
+_mixer = None
+
+def get_mixer():
+    """Built lazily so parallel_state is initialized. One RNG stream per
+    data-parallel rank; tensor-parallel ranks in the same group draw identically."""
+    global _mixer
+    if _mixer is None:
+        args = get_args()
+        _mixer = MixupCutmix(
+            num_classes=args.num_classes,
+            image_size=args.img_size,
+            mixup_alpha=args.mixup_alpha,
+            cutmix_alpha=args.cutmix_alpha,
+            prob=args.mix_prob,
+            switch_prob=args.mix_switch_prob,
+            seed=args.seed,
+            dp_rank=parallel_state.get_data_parallel_rank(),
+        )
+    return _mixer
+
+# -----------------------
 # Forward step
 # -----------------------
 
 def forward_step(data_iterator, model):
+    args = get_args()
     timers = get_timers()
     timers("batch").start()
     images, labels, paths, class_name, idx = get_batch(data_iterator)
+
+    # Training: mix images and build soft targets [B, num_classes].
+    # Eval (model.eval() is set by Megatron's evaluate loop): clean images, hard labels.
+    is_training = model.training
+    use_mix = is_training and args.mix_prob > 0 and (args.mixup_alpha > 0 or args.cutmix_alpha > 0)
+    if use_mix:
+        images, targets = get_mixer()(images, labels)
+    else:
+        targets = labels
 
     timers("batch").stop()
     #for info in zip(paths, labels, class_name):
@@ -388,18 +423,28 @@ def forward_step(data_iterator, model):
 
     def loss_func(output_tensor):
         #assert False
-        loss = F.cross_entropy(output_tensor, labels)
+        logits = output_tensor.float()
+        if is_training:
+            # Works with both soft (mixed) and hard targets.
+            loss = F.cross_entropy(logits, targets, label_smoothing=args.label_smoothing)
+        else:
+            # Plain CE on eval so val loss stays comparable across runs.
+            loss = F.cross_entropy(logits, labels)
+
+        # Accuracy against the dominant label. With mixing on, training
+        # accuracy is only a rough signal; val accuracy is what counts.
+        acc_labels = targets.argmax(dim=-1) if targets.dim() == 2 else labels
 
         with torch.no_grad():
             # ---- Top-1 accuracy ----
-            _, preds = torch.max(output_tensor, dim=-1)
-            
-            top1_acc = (preds == labels).float().mean()
+            _, preds = torch.max(logits, dim=-1)
+
+            top1_acc = (preds == acc_labels).float().mean()
 
             # ---- Top-5 accuracy ----
-            top5_preds = output_tensor.topk(min(output_tensor.size()[-1],5), dim=-1).indices
+            top5_preds = logits.topk(min(logits.size()[-1],5), dim=-1).indices
             top5_acc = (
-                top5_preds.eq(labels.unsqueeze(-1))
+                top5_preds.eq(acc_labels.unsqueeze(-1))
                 .any(dim=-1)
                 .float()
                 .mean())
@@ -419,6 +464,18 @@ def forward_step(data_iterator, model):
 
 def add_vit_args(parser):
     group = parser.add_argument_group("ViT")
+
+    # Regularization (defaults follow DeiT). Set --mix-prob 0 to disable mixing.
+    group.add_argument("--mixup-alpha", type=float, default=0.8,
+                       help="MixUp Beta(alpha, alpha); 0 disables MixUp.")
+    group.add_argument("--cutmix-alpha", type=float, default=1.0,
+                       help="CutMix Beta(alpha, alpha); 0 disables CutMix.")
+    group.add_argument("--mix-prob", type=float, default=1.0,
+                       help="Probability of applying MixUp/CutMix to a batch.")
+    group.add_argument("--mix-switch-prob", type=float, default=0.5,
+                       help="Probability of CutMix (vs MixUp) when both are enabled.")
+    group.add_argument("--label-smoothing", type=float, default=0.1,
+                       help="Label smoothing for the training loss.")
 
     return parser
 

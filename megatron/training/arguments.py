@@ -3282,6 +3282,19 @@ def _add_vision_args(parser):
     group.add_argument('--qk-l2-norm', action='store_true',
                        help='Use llama 4 qk l2 norm')
 
+    # Regularization (defaults follow DeiT). Set --mix-prob 0 to disable mixing.
+    group.add_argument("--vit-mixup-alpha", type=float, default=0.8,
+                       help="MixUp Beta(alpha, alpha); 0 disables MixUp.")
+    group.add_argument("--vit-cutmix-alpha", type=float, default=1.0,
+                       help="CutMix Beta(alpha, alpha); 0 disables CutMix.")
+    group.add_argument("--vit-mix-prob", type=float, default=1.0,
+                       help="Probability of applying MixUp/CutMix to a batch.")
+    group.add_argument("--vit-mix-switch-prob", type=float, default=0.5,
+                       help="Probability of CutMix (vs MixUp) when both are enabled.")
+    group.add_argument("--vit-label-smoothing", type=float, default=0.1,
+                       help="Label smoothing for the training loss.")
+
+
     return parser
 
 def _add_moe_args(parser):

@@ -79,7 +79,7 @@ class MegatronVisionDataset(MegatronDataset):
                 #transforms.CenterCrop(image_size),
                 transforms.RandomResizedCrop(image_size, interpolation=transforms.InterpolationMode.BICUBIC),
                 transforms.RandomHorizontalFlip(),
-                transforms.ColorJitter(0.4, 0.4, 0.4, 0.1),
+                #transforms.ColorJitter(0.4, 0.4, 0.4, 0.1),
                 transforms.RandAugment(num_ops=2, magnitude=9),
                 transforms.ToTensor(),
                 transforms.Normalize((0.485, 0.456, 0.406), (0.229, 0.224, 0.225)),
