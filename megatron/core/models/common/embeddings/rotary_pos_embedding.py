@@ -356,811 +356,286 @@ class MultimodalRotaryEmbedding(nn.Module):
             emb = get_pos_emb_on_this_cp_rank(emb, 0, cp_group)
         return emb
 
-def _init_rotary_base(module, rotary_base, num_heads, axes=2):
-    """
-    Initializes rotary_base consistently across RoPE variants.
+# ---------------------------------------------------------------------------
+# 2D RoPE variants for Vision Transformers
+#
+# Every variant returns Megatron-style angle tensors of shape
+#     [H*W, 1, num_heads, rotary_dim]
+# (tokens in row-major patch order). Megatron's apply_rotary_pos_emb rotates the
+# first rotary_dim channels of q/k by these angles and passes the remaining
+# dim - rotary_dim channels through untouched (NoPE channels).
+#
+# A variant only has to produce one angle per rotary channel *pair*,
+# [H*W, num_heads, rotary_dim // 2]; the shared base class duplicates it into the
+# rotate_half ([a, a]) or interleaved ([a0, a0, a1, a1, ...]) layout.
+# ---------------------------------------------------------------------------
 
-    axes=1  → axial / polar
-    axes=2  → mixed-axis variants
-
-    Supports:
-
-        rotary_base=None
-        len=1
-        len=num_heads
-        len=axes
-        len=num_heads*axes
-    """
-
-    if rotary_base is None:
-
-        module.rotary_base = nn.Parameter(
-            torch.ones(num_heads, axes)
-        )
-
-        module.freq_mode = "learned"
-
-        return
-
-    rotary_base = torch.tensor(rotary_base, dtype=torch.float32)
-
-    ########################################################
-    # shared scalar
-    ########################################################
-
-    if rotary_base.numel() == 1:
-
-        module.register_buffer(
-            "rotary_base",
-            rotary_base.repeat(num_heads, axes),
-            persistent=False,
-        )
-
-        module.freq_mode = "shared"
-
-        return
-
-    ########################################################
-    # shared per-axis
-    ########################################################
-
-    if rotary_base.numel() == axes:
-
-        module.register_buffer(
-            "rotary_base",
-            rotary_base.repeat(num_heads, 1),
-            persistent=False,
-        )
-
-        module.freq_mode = "shared_axis"
-
-        return
-
-    ########################################################
-    # per-head scalar
-    ########################################################
-
-    if rotary_base.numel() == num_heads:
-        module.register_buffer(
-            "rotary_base",
-            rotary_base[:, None].repeat(1, axes),
-            persistent=False,
-        )
-
-        module.freq_mode = "handpicked"
-
-        return
-
-    ########################################################
-    # per-head per-axis
-    ########################################################
-
-    if rotary_base.numel() == num_heads * axes:
-        module.register_buffer(
-            "rotary_base",
-            rotary_base.view(num_heads, axes),
-            persistent=False,
-        )
-        
-        module.freq_mode = "handpicked_axis"
-
-        return
-
-    raise ValueError(
-        "Invalid rotary_base length for given axes/head config"
-    )
 
 def _rotary_dim_from_fraction(dim, rope_fraction, multiple):
+    """Number of head channels that get RoPE, rounded down to a multiple of `multiple`."""
+    assert 0.0 < rope_fraction <= 1.0, f"rope_fraction must be in (0, 1], got {rope_fraction}"
     rotary_dim = int(dim * rope_fraction)
     rotary_dim = (rotary_dim // multiple) * multiple
     rotary_dim = max(multiple, min(rotary_dim, dim))
     if rotary_dim != dim * rope_fraction:
-        logger.warning(...)            # e.g. 0.3 * 64 = 19.2 -> 16
+        logger.warning(
+            "rope_fraction=%s of head dim %d is %.2f channels; using rotary_dim=%d "
+            "(must be a multiple of %d)",
+            rope_fraction, dim, dim * rope_fraction, rotary_dim, multiple,
+        )
     return rotary_dim
 
-def _get_periods(rotary_dim, rotary_base, multiple):
-        # n frequencies per axis, from 1 (fastest) down to exactly 1/base (slowest)
-        n = rotary_dim // multiple
-        exponents = torch.linspace(0, 1, n, dtype=torch.float32)
-        return 1 / (rotary_base ** exponents)
 
-class RotaryEmbeddingAxial(nn.Module):
-    """Axial RoPE numerics matching DINOv3 for Vision Transformers.
+def _get_frequencies(rotary_dim, rotary_base, multiple):
+    """Per-head frequencies, [num_heads, rotary_dim // multiple].
 
-    Produces RoPE angle embeddings for 2D patch grids.
-    Does not rotate tensors directly (Megatron-compatible).
+    Geometric from 1 (fastest) down to exactly 1 / base (slowest), so with
+    rotary_base of shape [num_heads, 1] each head can have its own base.
+    """
+    n = rotary_dim // multiple
+    exponents = torch.linspace(0, 1, n, dtype=torch.float32, device=rotary_base.device)
+    return 1 / (rotary_base ** exponents)
+
+
+def _grid_xy(H, W, device):
+    """Patch coordinates (x, y), each [H*W] float, in row-major token order."""
+    y, x = torch.meshgrid(
+        torch.arange(H, device=device, dtype=torch.float32),
+        torch.arange(W, device=device, dtype=torch.float32),
+        indexing="ij",
+    )
+    return x.flatten(), y.flatten()
+
+
+def _grid_polar(H, W, device):
+    """Patch coordinates (r, theta) about the top-left patch, each [H*W]."""
+    x, y = _grid_xy(H, W, device)
+    return torch.sqrt(x**2 + y**2), torch.atan2(y, x)
+
+
+class _VisionRotaryEmbedding(nn.Module):
+    """Shared setup and output layout for the 2D RoPE variants.
+
+    Subclasses set `multiple` (rotary_dim must divide by it) and
+    `learned_base_scale`, and implement `_half_angles`.
 
     Args:
         dim: Head dimension.
         num_heads: Number of attention heads.
-        rotary_base: RoPE base(s). If None, learn one per head.
+        rotary_base: RoPE base(s): a scalar, a sequence of length 1, or one per head.
+            If None, a per-head base is learned, initialised to U(0, learned_base_scale).
+        rotate_half: True for Megatron's rotate_half layout, False for interleaved
+            (i.e. rotary_interleaved = not rotate_half).
+        rope_fraction: Fraction of head channels that receive RoPE, in (0, 1].
         normalize_coords: Reserved for future use.
-        rotate_half: Match rotate_half or interleaved RoPE layout.
-        rope_fraction: Fraction of channels that receive RoPE.
-                       Must be in (0, 1].
     """
+
+    multiple = 4
+    learned_base_scale = 200.0
 
     def __init__(
         self,
         dim: int,
         num_heads: int,
         rotary_base=None,
-        normalize_coords: str = "separate",
         rotate_half: bool = True,
         rope_fraction: float = 1.0,
+        normalize_coords: str = "separate",
     ) -> None:
         super().__init__()
-
-        assert 0.0 < rope_fraction <= 1.0
-
-        self.dim = dim
-        self.rotate_half = rotate_half
-        self.axes = 1
-        self.normalize_coords = normalize_coords
-
-        #axial rope divides the head dimension by 4
-        self.multiple = 4
-
-        # Number of channels that receive RoPE.
-        # Rounded down to nearest multiple of 4 so that
-        # the frequency construction remains valid.
-        self.rotary_dim = _rotary_dim_from_fraction(dim, rope_fraction, 4)
-
-        self.rotary_base = self._init_rotary_base(
-            num_heads=num_heads,
-            rotary_base=rotary_base,
-            axes=self.axes,
-        )
-
-    def _init_rotary_base(self, num_heads, rotary_base, axes):
-        if rotary_base is None:
-            return nn.Parameter(torch.rand(num_heads, axes) * 1000)
-
-        rotary_base = torch.tensor(rotary_base, dtype=torch.float32)
-
-        assert (
-            rotary_base.numel() == 1
-            or len(rotary_base) == num_heads
-        ), (
-            f"num_heads and rotary_base must have compatible sizes. "
-            f"Got rotary_base size {len(rotary_base)}."
-        )
-
-        if rotary_base.numel() == 1:
-            return rotary_base.repeat(num_heads, axes)
-
-        return rotary_base[:, None].repeat(1, axes)
-
-    def _build_coords(self, H: int, W: int, device) -> Tensor:
-        y, x = torch.meshgrid(
-            torch.arange(H, device=device),
-            torch.arange(W, device=device),
-            indexing="ij",
-        )
-
-        coords = torch.stack([x, y], dim=-1)
-        return coords.view(-1, 2)
-
-    def get_embed(self, H: int, W: int, device) -> Tensor:
-        coords = self._build_coords(H, W, device)
-        periods = _get_periods(self.rotary_dim, self.rotary_base, self.multiple).to(device)
-
-        coords = coords[:, :, None, None]
-
-        angles = coords * periods[None, None, :, :]
-        angles = angles.permute(0, 2, 1, 3)
-        angles = angles.flatten(2, 3)
-
-        if self.rotate_half:
-            angles = angles.tile(2)
-        else:
-            angles = angles.repeat_interleave(2, dim=-1)
-
-        return angles[:, None, :, :]
-
-    def forward(
-        self,
-        H: int,
-        W: int,
-        device=None,
-    ) -> Tensor:
-        if device is None:
-            device = self.rotary_base.device
-
-        return self.get_embed(H, W, device)
-
-class RotaryEmbeddingMixedAxis(nn.Module):
-    """
-    Megatron-LM compatible mixed-axis 2D RoPE.
-
-    Produces angle tensors (not complex rotations).
-
-    Output shape:
-        [seq_len, 1, num_heads, dim]
-
-    Args:
-        dim: Head dimension.
-        num_heads: Number of attention heads.
-        rotary_base: RoPE base(s). If None, learn one per head.
-        rotate_half: Match rotate_half or interleaved layout.
-        rope_fraction: Fraction of channels that receive RoPE.
-    """
-
-    def __init__(
-        self,
-        dim: int,
-        num_heads: int,
-        rotary_base: float = 10.0,
-        rotate_half: bool = True,
-        rope_fraction: float = 1.0,
-    ):
-        super().__init__()
-
-        assert 0.0 < rope_fraction <= 1.0
-
         self.dim = dim
         self.num_heads = num_heads
         self.rotate_half = rotate_half
+        self.normalize_coords = normalize_coords
         self.axes = 1
-
-        #mixed axis rope divides the head dimension by 4
-        self.multiple = 4
-
-        # Number of output channels that receive RoPE.
-        # Must be divisible by 4 because mixed-axis RoPE
-        # builds frequencies in dim/4 chunks.
         self.rotary_dim = _rotary_dim_from_fraction(dim, rope_fraction, self.multiple)
+        self.rotary_base = self._init_rotary_base(rotary_base)
 
-        learned_thetas = rotary_base is None
-
-        self.rotary_base = self._init_rotary_base(
-            num_heads,
-            rotary_base,
-            self.axes,
-        )
-        
-        mag = _get_periods(self.rotary_dim, self.rotary_base, self.multiple)
-
-        freqs = []
-
-        for i in range(num_heads):
-            alpha = torch.rand(1) * 2 * math.pi
-
-            fx = torch.cat(
-                [
-                    mag[i, :] * torch.cos(alpha),
-                    mag[i, :] * torch.cos(math.pi / 2 + alpha),
-                ]
-            )
-
-            fy = torch.cat(
-                [
-                    mag[i, :] * torch.sin(alpha),
-                    mag[i, :] * torch.sin(math.pi / 2 + alpha),
-                ]
-            )
-
-            freqs.append(torch.stack([fx, fy], dim=0))
-
-        freqs = torch.stack(freqs, dim=0)
-
-        if learned_thetas:
-            self.freqs = nn.Parameter(freqs)
-        else:
-            self.register_buffer("freqs", freqs)
-
-    def _init_rotary_base(self, num_heads, rotary_base, axes):
+    def _init_rotary_base(self, rotary_base):
+        """[num_heads, axes] bases: a learned Parameter if None, else a fixed tensor."""
         if rotary_base is None:
             return nn.Parameter(
-                torch.rand(num_heads, axes) * 200
+                torch.rand(self.num_heads, self.axes) * self.learned_base_scale
             )
-
-        rotary_base = torch.tensor(rotary_base, dtype=torch.float32)
-
-        assert (
-            rotary_base.numel() == 1
-            or len(rotary_base) == num_heads
-        ), (
-            f"num_heads and rotary_base must have compatible sizes. "
-            f"Got rotary_base size {len(rotary_base)}."
+        rotary_base = torch.tensor(rotary_base, dtype=torch.float32).reshape(-1, 1)
+        assert rotary_base.shape[0] in (1, self.num_heads), (
+            f"rotary_base must have 1 or num_heads={self.num_heads} values, "
+            f"got {rotary_base.shape[0]}"
         )
+        return rotary_base.expand(self.num_heads, self.axes).clone()
 
-        if rotary_base.numel() == 1:
-            return rotary_base.repeat(num_heads, axes)
+    def _frequencies(self, device):
+        """[num_heads, rotary_dim // multiple] frequencies on `device`."""
+        return _get_frequencies(self.rotary_dim, self.rotary_base, self.multiple).to(device)
 
-        return rotary_base[:, None].repeat(1, axes)
+    def _default_device(self):
+        return self.rotary_base.device
 
-    def build_coords(self, H, W, device):
-        y, x = torch.meshgrid(
-            torch.arange(H, device=device),
-            torch.arange(W, device=device),
-            indexing="ij",
-        )
+    def _half_angles(self, H: int, W: int, device) -> Tensor:
+        """One angle per rotary channel pair: [H*W, num_heads, rotary_dim // 2]."""
+        raise NotImplementedError
 
-        return x.flatten().float(), y.flatten().float()
-
-    def get_embed(self, H, W, device):
-        x, y = self.build_coords(H, W, device)
-
-        fx = self.freqs[:, 0, :]
-        fy = self.freqs[:, 1, :]
-
-        angles_x = torch.einsum("n,hd->nhd", x, fx)
-        angles_y = torch.einsum("n,hd->nhd", y, fy)
-
-        angles = angles_x + angles_y
-
+    def get_embed(self, H: int, W: int, device) -> Tensor:
+        angles = self._half_angles(H, W, device)
         if self.rotate_half:
             angles = torch.cat([angles, angles], dim=-1)
         else:
             angles = angles.repeat_interleave(2, dim=-1)
-
         return angles[:, None, :, :]
 
-    def forward(self, H, W, device=None):
+    def forward(self, H: int, W: int, device=None) -> Tensor:
         if device is None:
-            device = self.freqs.device
-
+            device = self._default_device()
         return self.get_embed(H, W, device)
 
-import torch
-import torch.nn as nn
-from torch import Tensor
 
+class RotaryEmbeddingAxial(_VisionRotaryEmbedding):
+    """Axial 2D RoPE (DINOv3-style frequency layout, integer patch coordinates).
 
-class RotaryEmbeddingPolar(nn.Module):
-    """
-    Polar-coordinate RoPE for Vision Transformers.
-
-    Uses:
-        (radius r, angle theta)
-
-    instead of:
-        (x, y)
-
-    Produces Megatron-compatible angle tensors:
-
-        [seq_len, 1, num_heads, dim]
-
-    Args:
-        dim: Head dimension.
-        num_heads: Number of attention heads.
-        rotary_base: RoPE base(s). If None, learn one per head.
-        normalize_coords: Reserved for future use.
-        rotate_half: Match rotate_half or interleaved layout.
-        rope_fraction: Fraction of channels that receive RoPE.
+    The first half of the channel pairs rotate by x * f_k, the second half by
+    y * f_k, with f_k = base^(-k / (n - 1)), k = 0..n-1, n = rotary_dim / 4.
     """
 
-    def __init__(
-        self,
-        dim: int,
-        num_heads: int,
-        rotary_base: float = 100.0,
-        normalize_coords: str = "separate",
-        rotate_half: bool = True,
-        rope_fraction: float = 1.0,
-    ) -> None:
-        super().__init__()
+    multiple = 4
+    learned_base_scale = 1000.0
 
-        assert 0.0 < rope_fraction <= 1.0
+    def _coords(self, H, W, device):
+        return _grid_xy(H, W, device)
 
-        self.dim = dim
-        self.rotate_half = rotate_half
-        self.axes = 1
-        self.normalize_coords = normalize_coords
+    def _half_angles(self, H, W, device):
+        a, b = self._coords(H, W, device)
+        freqs = self._frequencies(device)  # [heads, n]
+        return torch.cat([a[:, None, None] * freqs, b[:, None, None] * freqs], dim=-1)
 
-        # Number of channels that receive RoPE.
-        # Must be divisible by 4 because the frequency
-        # construction generates dim/4 unique frequencies.
-        self.multiple = 4 
 
-        self.rotary_dim = _rotary_dim_from_fraction(dim, rope_fraction, self.multiple)
+class RotaryEmbeddingPolar(RotaryEmbeddingAxial):
+    """Axial RoPE on polar coordinates (r, theta) instead of (x, y)."""
 
-        self.rotary_base = self._init_rotary_base(
-            num_heads,
-            rotary_base,
-            self.axes,
-        )
+    learned_base_scale = 200.0
 
-    def _init_rotary_base(self, num_heads, rotary_base, axes):
-        if rotary_base is None:
-            return nn.Parameter(
-                torch.rand(num_heads, axes) * 200
-            )
+    def _coords(self, H, W, device):
+        return _grid_polar(H, W, device)
 
-        rotary_base = torch.tensor(rotary_base, dtype=torch.float32)
 
-        assert (
-            rotary_base.numel() == 1
-            or len(rotary_base) == num_heads
-        ), (
-            f"num_heads and rotary_base must have compatible sizes. "
-            f"Got rotary_base size {len(rotary_base)}."
-        )
+class RotaryEmbeddingMixedAxis(_VisionRotaryEmbedding):
+    """Mixed-axis 2D RoPE (RoPE-Mixed).
 
-        if rotary_base.numel() == 1:
-            return rotary_base.repeat(num_heads, axes)
-
-        return rotary_base[:, None].repeat(1, axes)
-
-    def _build_coords(self, H: int, W: int, device) -> Tensor:
-        y, x = torch.meshgrid(
-            torch.arange(H, device=device),
-            torch.arange(W, device=device),
-            indexing="ij",
-        )
-
-        x = x.float()
-        y = y.float()
-
-        r = torch.sqrt(x**2 + y**2)
-        theta = torch.atan2(y, x)
-
-        coords = torch.stack([r, theta], dim=-1)
-
-        return coords.view(-1, 2)
-
-    def get_embed(self, H: int, W: int, device) -> Tensor:
-        coords = self._build_coords(H, W, device)
-        periods = _get_periods(self.rotary_dim, self.rotary_base, self.multiple).to(device)
-
-        coords = coords[:, :, None, None]
-
-        angles = coords * periods[None, None, :, :]
-        angles = angles.permute(0, 2, 1, 3)
-        angles = angles.flatten(2, 3)
-
-        if self.rotate_half:
-            angles = angles.tile(2)
-        else:
-            angles = angles.repeat_interleave(2, dim=-1)
-
-        # Keep only rotary_dim channels
-        angles = angles[..., : self.rotary_dim]
-
-        return angles[:, None, :, :]
-
-    def forward(
-        self,
-        H: int,
-        W: int,
-        device=None,
-    ) -> Tensor:
-        if device is None:
-            device = self.rotary_base.device
-
-        return self.get_embed(H, W, device)
-    
-class RotaryEmbeddingPolarMixedAxis(nn.Module):
-    """
-    Mixed-axis Polar RoPE for Vision Transformers.
-
-    Uses per-head mixed directions in polar space:
-
-        angle = r * fr(head) + theta * ftheta(head)
-
-    Produces Megatron-compatible angle tensors:
-
-        [seq_len, 1, num_heads, dim]
-
-    Args:
-        dim: Head dimension.
-        num_heads: Number of attention heads.
-        rotary_base: RoPE base(s). If None, learn one per head.
-        normalize_coords: Reserved for future use.
-        rotate_half: Match rotate_half or interleaved layout.
-        rope_fraction: Fraction of channels that receive RoPE.
+    Each head draws a random direction alpha. Pair k of the first half rotates by
+    f_k * (x cos(alpha) + y sin(alpha)); pair k of the second half uses the
+    orthogonal direction alpha + pi/2. The resulting 2D frequencies are stored in
+    `freqs` [num_heads, 2, rotary_dim // 2] (learned if rotary_base is None).
     """
 
-    def __init__(
-        self,
-        dim: int,
-        num_heads: int,
-        rotary_base: float = 100.0,
-        normalize_coords: str = "separate",
-        rotate_half: bool = True,
-        rope_fraction: float = 1.0,
-    ) -> None:
-        super().__init__()
+    multiple = 4
+    learned_base_scale = 200.0
 
-        assert 0.0 < rope_fraction <= 1.0
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        mag = _get_frequencies(self.rotary_dim, self.rotary_base, self.multiple)  # [heads, n]
+        # One draw per head, in order, so the directions are reproducible under a seed.
+        alpha = torch.stack([torch.rand(1) for _ in range(self.num_heads)]) * 2 * math.pi
+        directions = (alpha, math.pi / 2 + alpha)
+        f_a = torch.cat([mag * torch.cos(d) for d in directions], dim=-1)
+        f_b = torch.cat([mag * torch.sin(d) for d in directions], dim=-1)
+        freqs = torch.stack([f_a, f_b], dim=1)  # [heads, 2, rotary_dim // 2]
 
-        self.dim = dim
-        self.num_heads = num_heads
-        self.axes = 1
-        self.normalize_coords = normalize_coords
-        self.rotate_half = rotate_half
-
-        # Number of output channels that receive RoPE.
-        # Rounded down to nearest multiple of 4 since the
-        # mixed-axis construction uses dim/4 frequency bands.
-        self.multiple = 4 
-
-        self.rotary_dim = _rotary_dim_from_fraction(dim, rope_fraction, self.multiple)
-
-        learned_thetas = rotary_base is None
-
-        self.rotary_base = self._init_rotary_base(
-            num_heads,
-            rotary_base,
-            self.axes,
-        )
-
-        base = (
-            torch.arange(0, self.rotary_dim, 4).float()
-            / self.rotary_dim
-        )
-
-        mag = _get_periods(self.rotary_dim, self.rotary_base, self.multiple)
-
-        freqs = []
-
-        for i in range(num_heads):
-            alpha = torch.rand(1) * 2 * math.pi
-
-            fr = torch.cat(
-                [
-                    mag[i] * torch.cos(alpha),
-                    mag[i] * torch.cos(math.pi / 2 + alpha),
-                ]
-            )
-
-            ftheta = torch.cat(
-                [
-                    mag[i] * torch.sin(alpha),
-                    mag[i] * torch.sin(math.pi / 2 + alpha),
-                ]
-            )
-
-            freqs.append(torch.stack([fr, ftheta], dim=0))
-
-        freqs = torch.stack(freqs, dim=0)
-
-        if learned_thetas:
+        if isinstance(self.rotary_base, nn.Parameter):
+            # NOTE: in this mode freqs is what is trained; rotary_base gets no gradient.
             self.freqs = nn.Parameter(freqs)
         else:
             self.register_buffer("freqs", freqs)
 
-    def _init_rotary_base(self, num_heads, rotary_base, axes):
-        if rotary_base is None:
-            return nn.Parameter(
-                torch.rand(num_heads, axes) * 200
-            )
+    def _default_device(self):
+        return self.freqs.device
 
-        rotary_base = torch.tensor(rotary_base, dtype=torch.float32)
+    def _coords(self, H, W, device):
+        return _grid_xy(H, W, device)
 
-        assert (
-            rotary_base.numel() == 1
-            or len(rotary_base) == num_heads
-        ), (
-            f"num_heads and rotary_base must have compatible sizes. "
-            f"Got rotary_base size {len(rotary_base)}."
+    def _half_angles(self, H, W, device):
+        a, b = self._coords(H, W, device)
+        return torch.einsum("n,hd->nhd", a, self.freqs[:, 0]) + torch.einsum(
+            "n,hd->nhd", b, self.freqs[:, 1]
         )
 
-        if rotary_base.numel() == 1:
-            return rotary_base.repeat(num_heads, axes)
 
-        return rotary_base[:, None].repeat(1, axes)
+class RotaryEmbeddingPolarMixedAxis(RotaryEmbeddingMixedAxis):
+    """Mixed-axis RoPE on polar coordinates: angle = r * f_r(head) + theta * f_theta(head)."""
 
-    def _build_coords(self, H: int, W: int, device):
-        y, x = torch.meshgrid(
-            torch.arange(H, device=device),
-            torch.arange(W, device=device),
-            indexing="ij",
-        )
+    def _coords(self, H, W, device):
+        return _grid_polar(H, W, device)
 
-        x = x.float()
-        y = y.float()
 
-        r = torch.sqrt(x**2 + y**2)
-        theta = torch.atan2(y, x)
-
-        return r.flatten(), theta.flatten()
-
-    def get_embed(self, H: int, W: int, device) -> Tensor:
-        r, theta = self._build_coords(H, W, device)
-
-        fr = self.freqs[:, 0, :]
-        ftheta = self.freqs[:, 1, :]
-
-        angles_r = torch.einsum("n,hd->nhd", r, fr)
-        angles_theta = torch.einsum("n,hd->nhd", theta, ftheta)
-
-        angles = angles_r + angles_theta
-
-        if self.rotate_half:
-            angles = torch.cat([angles, angles], dim=-1)
-        else:
-            angles = angles.repeat_interleave(2, dim=-1)
-
-        return angles[:, None, :, :]
-
-    def forward(
-        self,
-        H: int,
-        W: int,
-        device=None,
-    ) -> Tensor:
-        if device is None:
-            device = self.freqs.device
-
-        return self.get_embed(H, W, device)
-
-class RotaryEmbeddingHilbert(nn.Module):
-    """
-    Megatron-LM compatible Hilbert-curve RoPE.
-
-    Algorithm:
-
-    1) Build 1D RoPE sequence
-    2) Generate Hilbert traversal
-    3) Scatter sequence into 2D grid
-    4) Flatten grid back to ViT order
-
-    Produces:
-        [seq_len, 1, num_heads, dim]
-    """
-
-    def __init__(
-        self,
-        dim: int,
-        num_heads: int,
-        rotary_base: float = None,
-        rotate_half: bool = True,
-        rope_fraction: float = 1.0,
-    ):
-        super().__init__()
-
-        assert 0.0 < rope_fraction <= 1.0
-
-        self.dim = dim
-        self.num_heads = num_heads
-        self.rotate_half = rotate_half
-        self.axes = 1
-
-        # Number of channels receiving RoPE.
-        # Hilbert uses dim/2 frequencies, so round to a multiple of 2.
-        self.multiple = 2
-
-        self.rotary_dim = _rotary_dim_from_fraction(dim, rope_fraction, self.multiple)
-
-        self.rotary_base = self._init_rotary_base(
-            num_heads,
-            rotary_base,
-            self.axes,
-        )
-
-        # Match original implementation:
-        # supplied bases are assumed sqrt(base)
-        self.rotary_base = self.rotary_base ** 2
-
-    def _init_rotary_base(self, num_heads, rotary_base, axes):
-        if rotary_base is None:
-            return nn.Parameter(
-                torch.rand(num_heads, axes) * 200
-            )
-
-        rotary_base = torch.tensor(rotary_base, dtype=torch.float32)
-
-        assert (
-            rotary_base.numel() == 1
-            or len(rotary_base) == num_heads
-        ), (
-            f"num_heads and rotary_base must have compatible sizes. "
-            f"Got rotary_base size {len(rotary_base)}."
-        )
-
-        if rotary_base.numel() == 1:
-            return rotary_base.repeat(num_heads, axes)
-
-        return rotary_base[:, None].repeat(1, axes)
-
-    def _rot(self, s, x, y, rx, ry):
+def _hilbert_d2xy(n, d):
+    """(x, y) of the d-th cell along the Hilbert curve on an n x n grid (n a power of 2)."""
+    x = y = 0
+    s = 1
+    while s < n:
+        rx = 1 & (d // 2)
+        ry = 1 & (d ^ rx)
         if ry == 0:
             if rx == 1:
-                x = s - 1 - x
-                y = s - 1 - y
-
+                x, y = s - 1 - x, s - 1 - y
             x, y = y, x
+        x += s * rx
+        y += s * ry
+        d //= 4
+        s *= 2
+    return x, y
 
-        return x, y
 
-    def _hilbert_d2xy(self, n, d):
-        x = 0
-        y = 0
+@lru_cache(maxsize=None)
+def _hilbert_rank(H, W):
+    """Position along the Hilbert curve of each patch, in row-major order (tuple of H*W ints).
 
-        t = d
-        s = 1
+    The curve is drawn on the next power-of-2 grid; cells outside H x W are skipped.
+    """
+    n = 1 << (H - 1).bit_length()
+    rank = [None] * (H * W)
+    t = 0
+    for d in range(n * n):
+        x, y = _hilbert_d2xy(n, d)
+        if x < W and y < H:
+            rank[y * W + x] = t
+            t += 1
+            if t == H * W:
+                break
+    return tuple(rank)
 
-        while s < n:
-            rx = 1 & (t // 2)
-            ry = 1 & (t ^ rx)
 
-            x, y = self._rot(s, x, y, rx, ry)
+class RotaryEmbeddingHilbert(_VisionRotaryEmbedding):
+    """1D RoPE along a Hilbert curve through the patch grid.
 
-            x += s * rx
-            y += s * ry
+    Each patch gets the 1D position t of its cell along the curve, and pair k
+    rotates by t * f_k with f_k = (base^2)^(-k / (n - 1)), n = rotary_dim / 2.
+    The supplied (or learned) base is squared, i.e. treated as sqrt(base).
+    """
 
-            t //= 4
-            s *= 2
+    multiple = 2
+    learned_base_scale = 200.0
 
-        return x, y
+    def _frequencies(self, device):
+        return _get_frequencies(self.rotary_dim, self.rotary_base ** 2, self.multiple).to(device)
 
-    def build_hilbert_grid(self, H, W, device):
+    def _half_angles(self, H, W, device):
         assert H == W, "Hilbert RoPE requires square grids"
+        rank = torch.tensor(_hilbert_rank(H, W), device=device, dtype=torch.float32)
+        return rank[:, None, None] * self._frequencies(device)
 
-        N = H * W
 
-        n = 1 << (H - 1).bit_length()
+_VISION_ROPE_IMPLS = {
+    "axial": RotaryEmbeddingAxial,
+    "mixed_axis": RotaryEmbeddingMixedAxis,
+    "hilbert": RotaryEmbeddingHilbert,
+    "polar": RotaryEmbeddingPolar,
+    "mixed_polar": RotaryEmbeddingPolarMixedAxis,
+}
 
-        coords = []
-
-        for d in range(n * n):
-            x, y = self._hilbert_d2xy(n, d)
-
-            if x < W and y < H:
-                coords.append((x, y))
-
-                if len(coords) == N:
-                    break
-
-        return coords
-
-    def get_embed(self, H, W, device):
-        coords = self.build_hilbert_grid(H, W, device)
-        freq = _get_periods(self.rotary_dim, self.rotary_base, self.multiple).to(device)
-
-        N = H * W
-
-        seq_positions = torch.arange(
-            N,
-            device=device,
-            dtype=torch.float32,
-        )
-
-        angles_1d = (
-            seq_positions[:, None, None, None]
-            * freq[None, None, :, :]
-        )
-
-        angle_grid = torch.zeros(
-            H,
-            W,
-            1,
-            self.num_heads,
-            self.rotary_dim // 2,
-            device=device,
-        )
-
-        for idx, (x, y) in enumerate(coords):
-            angle_grid[y, x] = angles_1d[idx]
-
-        angles = angle_grid.flatten(0, 1)
-
-        if self.rotate_half:
-            angles = torch.cat([angles, angles], dim=-1)
-        else:
-            angles = angles.repeat_interleave(2, dim=-1)
-
-        return angles
-
-    def forward(self, H, W, device=None):
-        if device is None:
-            device = self.rotary_base.device
-
-        return self.get_embed(H, W, device)
 
 class RotaryEmbeddingViT(nn.Module):
-    """
-    Unified interface for all RoPE variants.
+    """Unified interface for the 2D RoPE variants.
 
-    Supported rope_impl:
-
-        "axial"
-        "mixed_axis"
-        "hilbert"
-        "polar"
-        "mixed_polar"
+    rope_impl is one of: "axial", "mixed_axis", "hilbert", "polar", "mixed_polar".
+    forward(H, W, device) returns angles of shape [H*W, 1, num_heads, rotary_dim].
     """
 
     def __init__(
@@ -1173,68 +648,20 @@ class RotaryEmbeddingViT(nn.Module):
         rope_fraction: float = 1.0,
     ):
         super().__init__()
-
-        self.rope_impl = rope_impl
-
-        if rope_impl == "axial":
-            self.impl = RotaryEmbeddingAxial(
-                dim=dim,
-                num_heads=num_heads,
-                rotary_base=rotary_base,
-                rotate_half=rotate_half,
-                rope_fraction=rope_fraction,
-            )
-
-        elif rope_impl == "mixed_axis":
-
-            assert num_heads is not None, (
-                "mixed_axis RoPE requires num_heads"
-            )
-
-            self.impl = RotaryEmbeddingMixedAxis(
-                dim=dim,
-                num_heads=num_heads,
-                rotary_base=rotary_base,
-                rotate_half=rotate_half,
-                rope_fraction=rope_fraction,
-            )
-
-        elif rope_impl == "hilbert":
-
-            self.impl = RotaryEmbeddingHilbert(
-                dim=dim,
-                num_heads=num_heads,
-                rotary_base=rotary_base,
-                rotate_half=rotate_half,
-                rope_fraction=rope_fraction,
-            )
-
-        elif rope_impl == "polar":
-
-            self.impl = RotaryEmbeddingPolar(
-                dim=dim,
-                num_heads=num_heads,
-                rotary_base=rotary_base,
-                rotate_half=rotate_half,
-                rope_fraction=rope_fraction,
-            )
-
-        elif rope_impl == "mixed_polar":
-
-            self.impl = RotaryEmbeddingPolarMixedAxis(
-                dim=dim,
-                num_heads=num_heads,
-                rotary_base=rotary_base,
-                rotate_half=rotate_half,
-                rope_fraction=rope_fraction,
-            )
-
-        else:
+        if rope_impl not in _VISION_ROPE_IMPLS:
             raise ValueError(
                 f"Unknown rope_impl '{rope_impl}'. "
-                "Supported: axial, mixed_axis, hilbert, "
-                "polar, mixed_polar"
+                f"Supported: {', '.join(_VISION_ROPE_IMPLS)}"
             )
+        assert num_heads is not None, f"{rope_impl} RoPE requires num_heads"
+        self.rope_impl = rope_impl
+        self.impl = _VISION_ROPE_IMPLS[rope_impl](
+            dim=dim,
+            num_heads=num_heads,
+            rotary_base=rotary_base,
+            rotate_half=rotate_half,
+            rope_fraction=rope_fraction,
+        )
 
     def forward(self, H, W, device=None):
         return self.impl(H, W, device=device)
